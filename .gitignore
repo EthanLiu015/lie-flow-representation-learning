@@ -1,0 +1,31 @@
+# data (fetched via script; never committed)
+data/raw/
+data/interim/
+data/processed/
+*.parquet
+*.csv
+
+# runs / artifacts
+experiments/*/
+backtests/*/
+plots/*/
+*.ckpt
+*.pt
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+build/
+dist/
+
+# env
+.venv/
+venv/
+.DS_Store
+
+# claude local
+.claude/settings.local.json

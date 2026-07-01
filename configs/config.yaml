@@ -1,0 +1,123 @@
+# Root Hydra config. Compose with groups: data/ model/ train/ backtest/ experiment/.
+# Every run fully reproducible from this + seed. No magic numbers in code.
+#
+# Usage:
+#   python -m src.train experiment=E3_prediction model=lieflow data.delta=5 seed=0
+#
+# Defaults mirror the tables in docs/model_spec.md §7 and docs/data_splits.md §8.
+
+defaults:
+  - data: multiasset
+  - features: default
+  - model: lieflow
+  - train: default
+  - splits: walkforward
+  - strategy: vol_timed
+  - backtest: default
+  - eval: default
+  - experiment: E3_prediction
+  - _self_
+
+seed: 0
+seeds: [0, 1, 2, 3, 4]        # multi-seed; report CIs
+device: cuda
+run_name: ${model.name}_${experiment.name}_d${data.delta}_s${seed}
+paths:
+  data_raw: data/raw
+  data_processed: data/processed
+  runs: experiments/${run_name}
+  plots: plots/${run_name}
+
+# ---------------------------------------------------------------------------
+# configs/data/multiasset.yaml
+data:
+  universe: [SPX, TLT, GLD, HYG, DXY, VIX]   # equity/bond/gold/credit/fx/vol
+  start: 2004-01-01
+  end: 2024-12-31
+  freq: 1d
+  delta: 5                    # transition horizon Δ; sweep {1,5,21}
+  point_in_time: true         # macro lagged to real publication; no survivorship
+  macro: [CPI, UNRATE, T10Y2Y, BAA10Y]       # lagged per data_splits.md §6
+
+# ---------------------------------------------------------------------------
+# configs/features/default.yaml
+features:
+  window_L: 60                # feature lookback
+  returns: log
+  include: [returns, realized_vol, corr_dispersion, factor_loadings, breadth]
+  normalize: expanding_zscore # backward-only; fit train-only per fold
+  stationarity_check: true
+
+# ---------------------------------------------------------------------------
+# configs/model/lieflow.yaml   (swap: global_gen, free_ode, latent_sde, vae, pca, ts2vec)
+model:
+  name: lieflow
+  k: 16                       # latent dim {8,16,32}
+  m: 3                        # generators {2,3,4,6}  -- key knob
+  encoder: tcn                # {mlp, tcn}
+  encoder_mode: frozen        # {frozen, joint}  -- key knob
+  generator:
+    positional: true          # G_φ(z) position-dependent (false => global-gen ablation)
+    time_dependent: false     # τ-independent primary; true = ablation only
+    hidden: [128, 128]
+  activation_head:
+    causal: true              # a_ψ(z_t) forecasting head, distilled from endpoint
+  decoder: {hidden: [128, 128]}   # reconstruction anchor
+
+# ---------------------------------------------------------------------------
+# configs/train/default.yaml
+train:
+  epochs_pretrain: 20         # encoder+decoder on L_rec + L_var first
+  epochs_flow: 100
+  batch_size: 256
+  lr: 3e-4
+  early_stop_metric: val_VER_c   # NOT total loss (dominated by reconstruction)
+  lambdas:
+    rec: 1.0
+    var: 1.0                  # VICReg-style anti-collapse
+    orth: 0.1
+    smooth: 0.1               # Dirichlet energy on frame field
+    sparse: 0.01
+    causal: 1.0
+  monitor: [L_fm, val_VER_c, std_z, rank_G, epoch_subspace_angle]
+
+# ---------------------------------------------------------------------------
+# configs/splits/walkforward.yaml   (see docs/data_splits.md)
+splits:
+  scheme: expanding           # {expanding, rolling}
+  test_width_w: 252
+  n_folds: 5
+  embargo_buffer: 5
+  gap_g: auto                 # max(L, Δ, h) + buffer
+  final_holdout_years: 3      # touched once, decision rule pre-registered
+  reference_encoder_for_stability: true   # frozen ref-E for cross-fold STAB
+
+# ---------------------------------------------------------------------------
+# configs/strategy/vol_timed.yaml
+strategy:
+  base_vol_target: 0.10
+  risk_score_head: drawdown   # {drawdown, transition}
+  exposure_fn: shrink_on_risk # w = clip(sigma_target/sigma_hat * f(r), 0, w_max)
+  w_max: 1.5
+  signal_smoothing: ewma
+  smoothing_halflife: 5
+
+# ---------------------------------------------------------------------------
+# configs/backtest/default.yaml
+backtest:
+  cost_bps: 5                 # sweep {1,3,5,10}; report break-even
+  execution: next_open
+  bootstrap: {method: stationary_block, block: 21, n: 500}
+
+# ---------------------------------------------------------------------------
+# configs/eval/default.yaml
+eval:
+  symmetry: {m_sweep: [1,2,3,4,6,8], permutation_null: block, n_perm: 200}
+  prediction: {vol: [rmse, qlike, r2_vs_har], classif: [roc_auc, pr_auc, brier]}
+  trading: [sharpe, sortino, calmar, maxdd, turnover, net_sharpe, deflated_sharpe]
+
+# ---------------------------------------------------------------------------
+# configs/experiment/*.yaml   (thin overlays selecting what to run)
+experiment:
+  name: E3_prediction
+  # E1_symmetry | E2_structure | E3_prediction | E4_trading | E5_stability | E6_ablation
