@@ -19,23 +19,55 @@ def _orthonormal_frame(Gz: np.ndarray) -> np.ndarray:
     return Q[:, keep]
 
 
+def _frame_stack(Z: np.ndarray, G) -> np.ndarray:
+    """Materialize the (T,k,m) generator stack from ``G``.
+
+    ``G`` may be a callable ``z -> (k,m)`` (planted field or a per-point model
+    wrapper) or an already-batched ``(T,k,m)`` array. Passing the array lets
+    callers evaluate the model once, in a single batch, instead of T times.
+    """
+    if callable(G):
+        return np.stack([np.asarray(G(z_t), float) for z_t in Z])
+    Gs = np.asarray(G, float)
+    if Gs.shape[0] != len(Z):
+        raise ValueError(
+            f"frame stack has {Gs.shape[0]} rows but Z has {len(Z)}"
+        )
+    return Gs
+
+
+def _orthonormal_stack(Gs: np.ndarray) -> np.ndarray:
+    """Batched QR with rank-deficient columns zeroed (drops them from the span).
+
+    Returns Q (T,k,m) whose masked columns are exactly zero, so projecting with
+    it reproduces the per-point column-dropping of ``_orthonormal_frame``: a zero
+    column contributes nothing to either Qᵀd or Q(...)—identical to omitting it.
+    """
+    Q, R = np.linalg.qr(Gs)
+    diag = np.abs(np.diagonal(R, axis1=1, axis2=2))  # (T,m)
+    keep = diag > 1e-10
+    return Q * keep[:, None, :]
+
+
+def _resid_energy(Q: np.ndarray, D: np.ndarray) -> float:
+    """Σ_t ‖(I - Q_t Q_tᵀ) d_t‖² for a zero-masked orthonormal stack Q."""
+    coef = np.einsum("tkm,tk->tm", Q, D)  # Q_tᵀ d_t
+    proj = np.einsum("tkm,tm->tk", Q, coef)  # Q_t (Q_tᵀ d_t)
+    r = D - proj
+    return float(np.sum(r * r))
+
+
 def variance_explained(Z: np.ndarray, D: np.ndarray, G, center: bool = True):
     """VER: fraction of displacement energy inside the generator subspace.
 
     Residual per t = (I - Q Qᵀ) d_t with Q an orthonormal frame at z_t. Returns
-    (VER_uncentered, VER_centered).
+    (VER_uncentered, VER_centered). ``G`` is a callable ``z -> (k,m)`` or a
+    precomputed ``(T,k,m)`` stack (see :func:`_frame_stack`).
     """
     Z = np.asarray(Z, float)
     D = np.asarray(D, float)
-    resid_sq = 0.0
-    for z_t, d_t in zip(Z, D):
-        Q = _orthonormal_frame(G(z_t))
-        if Q.shape[1] == 0:
-            resid_sq += float(d_t @ d_t)
-            continue
-        proj = Q @ (Q.T @ d_t)
-        r = d_t - proj
-        resid_sq += float(r @ r)
+    Q = _orthonormal_stack(_frame_stack(Z, G))
+    resid_sq = _resid_energy(Q, D)
 
     tot_unc = float(np.sum(D * D))
     Dc = D - D.mean(axis=0, keepdims=True)
@@ -93,11 +125,22 @@ def permutation_null(
     alone". Real must exceed it.
     """
     rng = np.random.default_rng(seed)
-    _, ver_c = variance_explained(Z, D, G)
+    Z = np.asarray(Z, float)
+    D = np.asarray(D, float)
+
+    # Frames depend on Z only; permutation shuffles D. Build the orthonormal
+    # stack once, then every null draw is a pair of einsums (no model, no QR).
+    Q = _orthonormal_stack(_frame_stack(Z, G))
+    Dc = D - D.mean(axis=0, keepdims=True)
+    tot_cen = float(np.sum(Dc * Dc)) + 1e-12
+    ver_c = 1.0 - _resid_energy(Q, D) / tot_cen
+
     null = np.empty(n_perm)
     for i in range(n_perm):
         Dp = _block_permute(D, block, rng)
-        _, null[i] = variance_explained(Z, Dp, G)
+        Dpc = Dp - Dp.mean(axis=0, keepdims=True)
+        tot = float(np.sum(Dpc * Dpc)) + 1e-12
+        null[i] = 1.0 - _resid_energy(Q, Dp) / tot
     mu, sd = float(null.mean()), float(null.std() + 1e-12)
     p_emp = (1 + int(np.sum(null >= ver_c))) / (n_perm + 1)
     return SymmetryReport(

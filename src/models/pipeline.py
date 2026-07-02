@@ -36,6 +36,15 @@ class PipelineBundle:
         return self.field.frame(zt)[0].cpu().numpy()
 
     @torch.no_grad()
+    def frames(self, Z: np.ndarray) -> np.ndarray:
+        """Batched generator stack G(Z) -> (T,k,m) in one model call.
+
+        Feed straight to symmetry.variance_explained / permutation_null instead
+        of the per-point `frame` callable — one forward pass, not T."""
+        zt = torch.tensor(np.asarray(Z, np.float32), device=self.device)
+        return self.field.frame(zt).cpu().numpy()
+
+    @torch.no_grad()
     def activations(self, Z: np.ndarray) -> np.ndarray:
         """Causal generator activations a(z_t) — the dynamical embedding.
         Only defined for modes with an activation head (not free_ode)."""
